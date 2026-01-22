@@ -1,47 +1,53 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# vps_vpn_doctor.sh
-# Diagnóstico + tuning básico para VPS usada como VPN (Xray/V2Ray/SOCKS/WG)
-# Modo seguro: sin cambios
-# Modo apply: aplica sysctl/limits/hashsize y crea swap si falta (opcional)
+# vps_vpn_doctor_v2.sh
+# Diagnóstico + corrección para VPS VPN (Xray/NGINX/WG/OpenVPN, etc.)
+# - Detecta backend iptables (legacy vs nf_tables)
+# - Detecta interfaz de salida real y configura MASQUERADE si falta
+# - Habilita ip_forward si está en 0
+# - Ajusta conntrack_max (new/old key) y timeouts si existen
+# - Carga nf_conntrack si no está cargado
+# - Swap opcional (solo si no hay y con --force-swap)
+#
+# Modo seguro: NO cambia nada. Usa --apply para aplicar.
 
 APPLY=0
-HASH_SIZE=65536
+FORCE_SWAP=0
+SWAP_SIZE="1G"
+FORCE_LEGACY=0
+
 CONNTRACK_MAX=262144
+HASH_SIZE=65536
 ESTABLISHED_TIMEOUT=1200
 TIME_WAIT_TIMEOUT=30
 CLOSE_WAIT_TIMEOUT=60
 PORT_RANGE_MIN=10240
 PORT_RANGE_MAX=65535
 NOFILE_LIMIT=1048576
-SWAP_SIZE="1G"
-FORCE_SWAP=0
+
+SYSCTL_FILE="/etc/sysctl.d/99-vpn-tuning.conf"
 
 usage() {
   cat <<'EOF'
 Uso:
-  sudo bash vps_vpn_doctor.sh            # Solo diagnóstico (no cambia nada)
-  sudo bash vps_vpn_doctor.sh --apply    # Aplica mejoras recomendadas
+  sudo bash vps_vpn_doctor_v2.sh                 # diagnóstico (no cambia nada)
+  sudo bash vps_vpn_doctor_v2.sh --apply         # aplica mejoras recomendadas
+
 Opcionales:
-  --force-swap     Crea swapfile si NO hay swap (default: no)
-  --swap-size 2G   Tamaño swapfile si se crea (default: 1G)
-  --conntrack-max N   (default: 262144)
-  --hashsize N        (default: 65536)
+  --force-swap          Crea swapfile si NO hay swap (default: no)
+  --swap-size 2G        Tamaño swapfile (default: 1G)
+  --force-legacy        Cambia iptables/ip6tables a legacy (recomendado si quieres estandarizar)
+  --conntrack-max N     (default: 262144)
+  --hashsize N          (default: 65536) (aplica tras reboot)
 EOF
 }
 
 log(){ echo -e "\n[+] $*"; }
-warn(){ echo -e "\n[!] $*"; }
-ok(){ echo -e "\n[OK] $*"; }
+ok(){ echo -e "[OK] $*"; }
+warn(){ echo -e "[!] $*"; }
 
-need_root() {
-  if [[ "${EUID}" -ne 0 ]]; then
-    echo "Ejecuta como root: sudo bash $0 ..."
-    exit 1
-  fi
-}
-
+need_root() { [[ "${EUID}" -eq 0 ]] || { echo "Usa sudo/root."; exit 1; }; }
 have_cmd(){ command -v "$1" >/dev/null 2>&1; }
 
 parse_args() {
@@ -50,6 +56,7 @@ parse_args() {
       --apply) APPLY=1; shift ;;
       --force-swap) FORCE_SWAP=1; shift ;;
       --swap-size) SWAP_SIZE="${2:-1G}"; shift 2 ;;
+      --force-legacy) FORCE_LEGACY=1; shift ;;
       --conntrack-max) CONNTRACK_MAX="${2:-262144}"; shift 2 ;;
       --hashsize) HASH_SIZE="${2:-65536}"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
@@ -58,38 +65,65 @@ parse_args() {
   done
 }
 
-detect_virt() {
-  local v="unknown"
+virt_type() {
   if have_cmd systemd-detect-virt; then
-    v="$(systemd-detect-virt || true)"
-    [[ -z "$v" ]] && v="none"
-  elif [[ -f /proc/1/environ ]] && tr '\0' '\n' </proc/1/environ | grep -qi container; then
-    v="container"
+    systemd-detect-virt || true
+  else
+    echo "unknown"
   fi
-  echo "$v"
 }
 
-show_basics() {
-  log "Sistema"
-  echo "Hostname: $(hostname)"
-  echo "Kernel:   $(uname -r)"
-  echo "Uptime:   $(uptime -p 2>/dev/null || uptime)"
-  echo "Virt:     $(detect_virt)"
-
-  log "Disco (df -h)"
-  df -h || true
-
-  log "Memoria (free -h)"
-  free -h || true
-
-  log "CPU/Load (uptime)"
-  uptime || true
+iptables_backend() {
+  if ! have_cmd iptables; then
+    echo "missing"
+    return
+  fi
+  local v
+  v="$(iptables -V 2>/dev/null || true)"
+  if echo "$v" | grep -qi "nf_tables"; then
+    echo "nf_tables"
+  elif echo "$v" | grep -qi "legacy"; then
+    echo "legacy"
+  else
+    echo "unknown"
+  fi
 }
 
-conntrack_paths() {
-  # Devuelve "new" si /proc/sys/net/netfilter/nf_conntrack_max existe
-  # "old" si /proc/sys/net/nf_conntrack_max existe
-  # "none" si ninguna
+default_iface() {
+  # interfaz de salida real (la que tiene la ruta default)
+  local dev
+  dev="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+  echo "${dev:-}"
+}
+
+ensure_sysctl_line() {
+  local key="$1" val="$2"
+  mkdir -p /etc/sysctl.d
+  touch "$SYSCTL_FILE"
+  if grep -qE "^\s*${key}\s*=" "$SYSCTL_FILE"; then
+    sed -i "s|^\s*${key}\s*=.*|${key}=${val}|g" "$SYSCTL_FILE"
+  else
+    echo "${key}=${val}" >> "$SYSCTL_FILE"
+  fi
+}
+
+sysctl_has_key() {
+  local key="$1"
+  sysctl -a 2>/dev/null | grep -qE "^${key}\s*="
+}
+
+sysctl_read() {
+  local key="$1"
+  sysctl -n "$key" 2>/dev/null || echo ""
+}
+
+sysctl_set() {
+  local key="$1" val="$2"
+  sysctl -w "${key}=${val}" >/dev/null 2>&1
+}
+
+conntrack_key_mode() {
+  # Devuelve "new" (net.netfilter.nf_conntrack_max) o "old" (net.nf_conntrack_max) o "none"
   if [[ -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
     echo "new"
   elif [[ -e /proc/sys/net/nf_conntrack_max ]]; then
@@ -100,211 +134,21 @@ conntrack_paths() {
 }
 
 load_conntrack_module() {
-  # Intenta cargar nf_conntrack si existe modprobe
-  if have_cmd modprobe; then
-    modprobe nf_conntrack 2>/dev/null || true
-  fi
+  have_cmd modprobe || return 0
+  modprobe nf_conntrack 2>/dev/null || true
 }
 
-read_sysctl_value() {
-  local key="$1"
-  sysctl -n "$key" 2>/dev/null || echo ""
-}
-
-write_sysctl_kv() {
-  local key="$1" val="$2"
-  # Cambia en runtime
-  sysctl -w "${key}=${val}" >/dev/null 2>&1 || return 1
-  return 0
-}
-
-ensure_sysctl_conf_line() {
-  local key="$1" val="$2"
-  local f="/etc/sysctl.d/99-vpn-tuning.conf"
-  mkdir -p /etc/sysctl.d
-  if [[ -f "$f" ]] && grep -qE "^\s*${key}\s*=" "$f"; then
-    sed -i "s|^\s*${key}\s*=.*|${key}=${val}|g" "$f"
-  else
-    echo "${key}=${val}" >> "$f"
-  fi
-}
-
-report_conntrack() {
-  log "Conntrack (seguimiento de conexiones)"
-
-  local path; path="$(conntrack_paths)"
-  if [[ "$path" == "none" ]]; then
-    warn "No existe nf_conntrack_max en /proc. Posible OpenVZ/LXC/contenedor o kernel sin netfilter expuesto."
-    echo "Prueba:"
-    echo "  systemd-detect-virt"
-    echo "  ls /proc/sys/net /proc/sys/net/netfilter"
-    return 0
-  fi
-
-  local max_key count_key
-  if [[ "$path" == "new" ]]; then
-    max_key="net.netfilter.nf_conntrack_max"
-    count_key="net.netfilter.nf_conntrack_count"
-  else
-    max_key="net.nf_conntrack_max"
-    count_key="net.nf_conntrack_count"
-  fi
-
-  local max count
-  max="$(read_sysctl_value "$max_key")"
-  count="$(read_sysctl_value "$count_key")"
-
-  if [[ -z "$max" || -z "$count" ]]; then
-    warn "Conntrack no está accesible aún. Intentando cargar módulo nf_conntrack..."
-    load_conntrack_module
-    max="$(read_sysctl_value "$max_key")"
-    count="$(read_sysctl_value "$count_key")"
-  fi
-
-  if [[ -z "$max" || -z "$count" ]]; then
-    warn "No puedo leer conntrack. Probable limitación del proveedor/virtualización."
-    return 0
-  fi
-
-  echo "conntrack_count: $count"
-  echo "conntrack_max:   $max"
-
-  # porcentaje
-  if [[ "$max" =~ ^[0-9]+$ ]] && [[ "$count" =~ ^[0-9]+$ ]] && [[ "$max" -gt 0 ]]; then
-    local pct=$(( count * 100 / max ))
-    echo "Uso:            ${pct}%"
-    if (( pct >= 80 )); then
-      warn "Está alto (>=80%). Esto causa cortes: 'table full, dropping packet'."
-    else
-      ok "Uso de conntrack dentro de rango."
-    fi
-  fi
-
-  log "Logs relacionados (dmesg)"
-  dmesg -T 2>/dev/null | egrep -i "conntrack|table full" | tail -20 || echo "(sin entradas recientes)"
-}
-
-apply_conntrack_tuning() {
-  local path; path="$(conntrack_paths)"
-  if [[ "$path" == "none" ]]; then
-    warn "No aplicar conntrack: no existe /proc sysctl de conntrack (posible OpenVZ/LXC)."
-    return 0
-  fi
-
-  local max_key count_key
-  if [[ "$path" == "new" ]]; then
-    max_key="net.netfilter.nf_conntrack_max"
-    count_key="net.netfilter.nf_conntrack_count"
-  else
-    max_key="net.nf_conntrack_max"
-    count_key="net.nf_conntrack_count"
-  fi
-
-  log "Aplicando tuning conntrack (max=${CONNTRACK_MAX})"
-  load_conntrack_module
-
-  if write_sysctl_kv "$max_key" "$CONNTRACK_MAX"; then
-    ok "Runtime: ${max_key}=${CONNTRACK_MAX}"
-    ensure_sysctl_conf_line "$max_key" "$CONNTRACK_MAX"
-  else
-    warn "No pude setear ${max_key}. Probable restricción del sistema."
-    return 0
-  fi
-
-  # timeouts (solo si existen llaves, varían según kernel)
-  for kv in \
-    "net.netfilter.nf_conntrack_tcp_timeout_established=${ESTABLISHED_TIMEOUT}" \
-    "net.netfilter.nf_conntrack_tcp_timeout_time_wait=${TIME_WAIT_TIMEOUT}" \
-    "net.netfilter.nf_conntrack_tcp_timeout_close_wait=${CLOSE_WAIT_TIMEOUT}"
-  do
-    local k="${kv%%=*}" v="${kv#*=}"
-    if sysctl -a 2>/dev/null | grep -qE "^${k}\s*="; then
-      if write_sysctl_kv "$k" "$v"; then
-        ensure_sysctl_conf_line "$k" "$v"
-        ok "Runtime: ${k}=${v}"
-      else
-        warn "No pude setear ${k}"
-      fi
-    fi
-  done
-
-  # puertos efímeros
-  if sysctl -a 2>/dev/null | grep -qE "^net.ipv4.ip_local_port_range\s*="; then
-    if write_sysctl_kv "net.ipv4.ip_local_port_range" "${PORT_RANGE_MIN} ${PORT_RANGE_MAX}" 2>/dev/null; then
-      ensure_sysctl_conf_line "net.ipv4.ip_local_port_range" "${PORT_RANGE_MIN} ${PORT_RANGE_MAX}"
-      ok "Runtime: net.ipv4.ip_local_port_range=${PORT_RANGE_MIN} ${PORT_RANGE_MAX}"
-    else
-      warn "No pude setear net.ipv4.ip_local_port_range"
-    fi
-  fi
-
-  # aplicar persistente
-  sysctl --system >/dev/null 2>&1 || sysctl -p >/dev/null 2>&1 || true
-
-  log "Verificación"
-  echo "max:   $(read_sysctl_value "$max_key")"
-  echo "count: $(read_sysctl_value "$count_key")"
-}
-
-report_ulimit() {
-  log "Límites de archivos (ulimit nofile)"
-  local cur
-  cur="$(ulimit -n 2>/dev/null || echo "")"
-  echo "ulimit -n (sesión actual): ${cur:-desconocido}"
-  if [[ -n "$cur" ]] && [[ "$cur" =~ ^[0-9]+$ ]] && [[ "$cur" -lt 65535 ]]; then
-    warn "Está bajo para VPN. Recomendado >= 65535 (ideal 1048576 para Xray)."
-  else
-    ok "Parece suficiente para la sesión actual."
-  fi
-}
-
-apply_ulimit_tuning() {
-  log "Aplicando límites nofile en /etc/security/limits.d/99-nofile.conf"
-  mkdir -p /etc/security/limits.d
-  cat >/etc/security/limits.d/99-nofile.conf <<EOF
-* soft nofile ${NOFILE_LIMIT}
-* hard nofile ${NOFILE_LIMIT}
-root soft nofile ${NOFILE_LIMIT}
-root hard nofile ${NOFILE_LIMIT}
-EOF
-  ok "Es persistente para sesiones nuevas (re-login)."
-
-  # systemd overrides (si existe xray.service)
-  if systemctl list-unit-files 2>/dev/null | grep -qE "^xray\.service"; then
-    log "Detectado xray.service: aplicando LimitNOFILE=${NOFILE_LIMIT}"
-    mkdir -p /etc/systemd/system/xray.service.d
-    cat >/etc/systemd/system/xray.service.d/limits.conf <<EOF
-[Service]
-LimitNOFILE=${NOFILE_LIMIT}
-EOF
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl restart xray >/dev/null 2>&1 || true
-    ok "Override aplicado y xray reiniciado (si estaba instalado)."
-  else
-    warn "No detecto xray.service (si usas otro unit/nombre, ajusta manualmente)."
-  fi
-}
-
-report_swap() {
-  log "Swap"
-  swapon --show || echo "(sin swap activa)"
-}
-
-apply_swap_if_needed() {
+ensure_swap() {
   if swapon --show | grep -q .; then
-    ok "Ya tienes swap activa."
+    ok "Swap activa."
     return 0
   fi
   if [[ "$FORCE_SWAP" -ne 1 ]]; then
-    warn "No hay swap activa. Si quieres que el script cree swapfile, usa --force-swap"
+    warn "No hay swap activa. (Usa --force-swap para crear swapfile)"
     return 0
   fi
-
-  log "Creando swapfile (${SWAP_SIZE}) en /swapfile"
-  if [[ -e /swapfile ]]; then
-    warn "/swapfile ya existe. No lo sobreescribo."
-    return 0
-  fi
+  log "Creando swapfile ${SWAP_SIZE} en /swapfile"
+  [[ -e /swapfile ]] && { warn "/swapfile ya existe; no lo sobreescribo."; return 0; }
   fallocate -l "${SWAP_SIZE}" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=$(( ${SWAP_SIZE%G} * 1024 )) status=progress
   chmod 600 /swapfile
   mkswap /swapfile >/dev/null
@@ -313,39 +157,266 @@ apply_swap_if_needed() {
   ok "Swapfile creada y persistente."
 }
 
-report_firewall() {
-  log "Firewall"
-  if have_cmd ufw; then
-    echo "UFW: $(ufw status 2>/dev/null | head -1 || true)"
-  fi
-  if have_cmd firewall-cmd; then
-    echo "firewalld: $(firewall-cmd --state 2>/dev/null || true)"
-  fi
-  echo "Sugerencia: si tienes SOCKS/VPN público, limita por IP o rate-limit del puerto."
+report_basics() {
+  log "Sistema"
+  echo "Hostname:  $(hostname)"
+  echo "Kernel:    $(uname -r)"
+  echo "Virt:      $(virt_type)"
+  echo "Iptables:  $(iptables_backend)"
+  echo "Iface out: $(default_iface)"
+
+  log "Disco"
+  df -h || true
+
+  log "Memoria"
+  free -h || true
+
+  log "Swap"
+  swapon --show || echo "(sin swap activa)"
+
+  log "Load"
+  uptime || true
 }
 
-report_network_sockets() {
-  log "Sockets/Conexiones (vista rápida)"
-  if have_cmd ss; then
-    ss -s || true
-  elif have_cmd netstat; then
-    netstat -s | head -50 || true
-  else
-    echo "Instala iproute2 (ss) para mejores métricas."
+report_ulimit() {
+  log "ulimit nofile"
+  echo "ulimit -n: $(ulimit -n 2>/dev/null || echo "?")"
+}
+
+apply_ulimit() {
+  log "Aplicando nofile=${NOFILE_LIMIT} (sesiones nuevas)"
+  mkdir -p /etc/security/limits.d
+  cat >/etc/security/limits.d/99-nofile.conf <<EOF
+* soft nofile ${NOFILE_LIMIT}
+* hard nofile ${NOFILE_LIMIT}
+root soft nofile ${NOFILE_LIMIT}
+root hard nofile ${NOFILE_LIMIT}
+EOF
+  ok "limits.d listo."
+  # Si existe xray.service, lo ajusta
+  if have_cmd systemctl && systemctl list-unit-files 2>/dev/null | grep -qE "^xray\.service"; then
+    mkdir -p /etc/systemd/system/xray.service.d
+    cat >/etc/systemd/system/xray.service.d/limits.conf <<EOF
+[Service]
+LimitNOFILE=${NOFILE_LIMIT}
+EOF
+    systemctl daemon-reload || true
+    systemctl restart xray || true
+    ok "LimitNOFILE aplicado a xray.service (si estaba)."
   fi
 }
 
-report_xray() {
-  log "Xray (si existe)"
-  if systemctl list-unit-files 2>/dev/null | grep -qE "^xray\.service"; then
-    systemctl status xray --no-pager -l || true
-    echo
-    echo "Últimos logs:"
-    journalctl -u xray --since "30 minutes ago" --no-pager | tail -200 || true
+report_conntrack() {
+  log "Conntrack"
+  load_conntrack_module
+  local mode; mode="$(conntrack_key_mode)"
+
+  if [[ "$mode" == "none" ]]; then
+    warn "No se ve nf_conntrack_max en /proc. (En KVM normalmente es módulo no cargado o algo raro del sistema.)"
+    echo "Sugerido:"
+    echo "  modprobe nf_conntrack"
+    echo "  ls /proc/sys/net /proc/sys/net/netfilter"
+    return 0
+  fi
+
+  local max_key count_key
+  if [[ "$mode" == "new" ]]; then
+    max_key="net.netfilter.nf_conntrack_max"
+    count_key="net.netfilter.nf_conntrack_count"
   else
-    echo "No detecto xray.service. (ok si usas otro nombre o docker)"
+    max_key="net.nf_conntrack_max"
+    count_key="net.nf_conntrack_count"
+  fi
+
+  local max count
+  max="$(sysctl_read "$max_key")"
+  count="$(sysctl_read "$count_key")"
+  echo "count: ${count:-?}"
+  echo "max:   ${max:-?}"
+
+  if [[ -n "${max:-}" && -n "${count:-}" && "$max" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ && "$max" -gt 0 ]]; then
+    echo "uso:   $(( count * 100 / max ))%"
+  fi
+
+  log "dmesg conntrack"
+  dmesg -T 2>/dev/null | egrep -i "conntrack|table full" | tail -10 || echo "(sin entradas recientes)"
+}
+
+apply_conntrack() {
+  log "Aplicando tuning conntrack"
+  load_conntrack_module
+
+  local mode; mode="$(conntrack_key_mode)"
+  if [[ "$mode" == "none" ]]; then
+    warn "No puedo aplicar conntrack: no existe clave en /proc (posible limitación)."
+    return 0
+  fi
+
+  local max_key
+  if [[ "$mode" == "new" ]]; then
+    max_key="net.netfilter.nf_conntrack_max"
+  else
+    max_key="net.nf_conntrack_max"
+  fi
+
+  if sysctl_set "$max_key" "$CONNTRACK_MAX"; then
+    ensure_sysctl_line "$max_key" "$CONNTRACK_MAX"
+    ok "${max_key}=${CONNTRACK_MAX}"
+  else
+    warn "No pude setear ${max_key} (restricción del sistema?)."
+  fi
+
+  # timeouts si existen
+  for kv in \
+    "net.netfilter.nf_conntrack_tcp_timeout_established=${ESTABLISHED_TIMEOUT}" \
+    "net.netfilter.nf_conntrack_tcp_timeout_time_wait=${TIME_WAIT_TIMEOUT}" \
+    "net.netfilter.nf_conntrack_tcp_timeout_close_wait=${CLOSE_WAIT_TIMEOUT}"
+  do
+    local k="${kv%%=*}" v="${kv#*=}"
+    if sysctl_has_key "$k"; then
+      sysctl_set "$k" "$v" && ensure_sysctl_line "$k" "$v" && ok "${k}=${v}" || true
+    fi
+  done
+
+  # puertos efímeros
+  if sysctl_has_key "net.ipv4.ip_local_port_range"; then
+    sysctl -w "net.ipv4.ip_local_port_range=${PORT_RANGE_MIN} ${PORT_RANGE_MAX}" >/dev/null 2>&1 || true
+    ensure_sysctl_line "net.ipv4.ip_local_port_range" "${PORT_RANGE_MIN} ${PORT_RANGE_MAX}"
+    ok "net.ipv4.ip_local_port_range=${PORT_RANGE_MIN} ${PORT_RANGE_MAX}"
+  fi
+
+  sysctl --system >/dev/null 2>&1 || true
+}
+
+report_forward_nat() {
+  log "Forward + NAT"
+
+  echo "ip_forward: $(sysctl_read net.ipv4.ip_forward || echo "?")"
+  echo
+  echo "iptables -t nat (POSTROUTING):"
+  iptables -t nat -L POSTROUTING -n -v || true
+
+  echo
+  echo "Ruta default:"
+  ip route show default || true
+}
+
+ensure_ip_forward() {
+  local cur
+  cur="$(sysctl_read net.ipv4.ip_forward)"
+  if [[ "$cur" == "1" ]]; then
+    ok "ip_forward=1"
+    return 0
+  fi
+  sysctl_set net.ipv4.ip_forward 1 || true
+  ensure_sysctl_line net.ipv4.ip_forward 1
+  ok "Habilitado net.ipv4.ip_forward=1"
+}
+
+nat_has_masquerade() {
+  local out_if="$1"
+  iptables -t nat -S POSTROUTING 2>/dev/null | grep -qE -- "-o ${out_if}\b.*-j MASQUERADE"
+}
+
+ensure_masquerade() {
+  local out_if="$1"
+  [[ -z "$out_if" ]] && { warn "No pude detectar interfaz de salida (default)."; return 1; }
+
+  # Crea tabla nat si no existe (por si kernel raro)
+  iptables -t nat -L >/dev/null 2>&1 || true
+
+  if nat_has_masquerade "$out_if"; then
+    ok "MASQUERADE ya existe para -o ${out_if}"
+    return 0
+  fi
+
+  # Inserta al inicio para que aplique antes que otras reglas
+  iptables -t nat -I POSTROUTING 1 -o "$out_if" -j MASQUERADE
+  ok "Agregada regla: iptables -t nat -I POSTROUTING 1 -o ${out_if} -j MASQUERADE"
+}
+
+persist_iptables_if_possible() {
+  if have_cmd dpkg && dpkg -s iptables-persistent >/dev/null 2>&1; then
+    iptables-save > /etc/iptables/rules.v4
+    ok "Reglas guardadas en /etc/iptables/rules.v4 (iptables-persistent)."
+    return 0
+  fi
+
+  if have_cmd apt; then
+    warn "Para persistir reglas tras reboot, instala iptables-persistent:"
+    echo "  apt install -y iptables-persistent"
+    echo "  iptables-save > /etc/iptables/rules.v4"
+  else
+    warn "No detecto apt. Persiste reglas según tu distro."
   fi
 }
+
+force_legacy() {
+  [[ "$FORCE_LEGACY" -eq 1 ]] || return 0
+  have_cmd update-alternatives || { warn "No existe update-alternatives"; return 0; }
+
+  log "Forzando iptables/ip6tables a legacy (manual mode)"
+  update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
+  update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+  update-alternatives --set arptables /usr/sbin/arptables-legacy >/dev/null 2>&1 || true
+  update-alternatives --set ebtables /usr/sbin/ebtables-legacy >/dev/null 2>&1 || true
+  ok "iptables backend ahora: $(iptables_backend)"
+}
+
+apply_hashsize() {
+  log "Configurando hashsize=${HASH_SIZE} (toma efecto tras reboot)"
+  mkdir -p /etc/modprobe.d
+  echo "options nf_conntrack hashsize=${HASH_SIZE}" > /etc/modprobe.d/nf_conntrack.conf
+  if have_cmd update-initramfs; then
+    update-initramfs -u || true
+    ok "initramfs actualizado (reboot recomendado)."
+  else
+    warn "No existe update-initramfs. Aplica tras reboot/carga del módulo."
+  fi
+}
+
+main() {
+  need_root
+  parse_args "$@"
+
+  report_basics
+  report_ulimit
+  report_conntrack
+  report_forward_nat
+
+  if [[ "$APPLY" -ne 1 ]]; then
+    log "Modo diagnóstico. Para aplicar: sudo bash $0 --apply"
+    echo "Extras: --force-legacy  --force-swap --swap-size 1G"
+    exit 0
+  fi
+
+  log "=== APLICANDO CAMBIOS ==="
+  force_legacy
+  ensure_swap
+  ensure_ip_forward
+  apply_conntrack
+  apply_hashsize
+  apply_ulimit
+
+  # NAT/MASQUERADE según interfaz real
+  local out_if
+  out_if="$(default_iface)"
+  if [[ -z "$out_if" ]]; then
+    warn "No detecté interfaz default. No puedo aplicar MASQUERADE automático."
+  else
+    ensure_masquerade "$out_if"
+    persist_iptables_if_possible
+  fi
+
+  log "=== POST-CHECK ==="
+  report_conntrack
+  report_forward_nat
+
+  warn "Recomendado: reboot para aplicar hashsize al 100%."
+}
+
+main "$@"
+
 
 apply_hashsize() {
   # Solo prepara para próximo arranque
